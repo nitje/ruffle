@@ -94,6 +94,222 @@ pub enum RegisterError {
     ShortMp3,
 }
 
+// Shared by the script producer and the mixer consumer. No GC references cross threads.
+#[derive(Clone, Default)]
+pub struct DynamicPcmQueue(std::sync::Arc<DynamicPcmShared>);
+
+#[derive(Default)]
+struct DynamicPcmShared {
+    state: std::sync::Mutex<DynamicPcmState>,
+    // 0 = temporary underrun, 1 = data available, 2 = finished and drained.
+    // Published under the queue lock, read without locking by the mixer.
+    ready: std::sync::atomic::AtomicU8,
+}
+
+#[derive(Default)]
+struct DynamicPcmState {
+    frames: std::collections::VecDeque<[i16; 2]>,
+    produced: u64,
+    finished: bool,
+}
+
+impl DynamicPcmQueue {
+    fn status(&self) -> (usize, u64, bool) {
+        let state = self.0.state.lock().unwrap();
+        (state.frames.len(), state.produced, state.finished)
+    }
+
+    fn append(&self, frames: Vec<[i16; 2]>, finished: bool) {
+        let mut state = self.0.state.lock().unwrap();
+        if state.finished {
+            return;
+        }
+        state.produced = state.produced.saturating_add(frames.len() as u64);
+        state.frames.extend(frames);
+        state.finished = finished;
+        self.publish(&state);
+    }
+
+    fn publish(&self, state: &DynamicPcmState) {
+        let ready = if !state.frames.is_empty() {
+            1
+        } else if state.finished {
+            2
+        } else {
+            0
+        };
+        self.0
+            .ready
+            .store(ready, std::sync::atomic::Ordering::Release);
+    }
+
+    fn read_block(&self, block: &mut [[i16; 2]]) -> usize {
+        // Avoid locking on each silent frame while waiting for the producer.
+        if self.0.ready.load(std::sync::atomic::Ordering::Acquire) != 1 {
+            return 0;
+        }
+        let mut state = self.0.state.lock().unwrap();
+        let count = block.len().min(state.frames.len());
+        for (dst, src) in block.iter_mut().zip(state.frames.drain(..count)) {
+            *dst = src;
+        }
+        self.publish(&state);
+        count
+    }
+
+    fn exhausted(&self) -> bool {
+        self.0.ready.load(std::sync::atomic::Ordering::Acquire) == 2
+    }
+}
+
+// Each mixer stream owns its own fixed-size consumer block. Producer status
+// counts the shared queue, so lookahead may include up to 128 extra frames.
+// Local tail samples must drain even after the shared queue reports EOF.
+pub(super) struct DynamicPcmReader {
+    queue: DynamicPcmQueue,
+    block: [[i16; 2]; 128],
+    cursor: usize,
+    len: usize,
+}
+
+impl DynamicPcmReader {
+    pub(super) fn new(queue: DynamicPcmQueue) -> Self {
+        Self {
+            queue,
+            block: [[0; 2]; 128],
+            cursor: 0,
+            len: 0,
+        }
+    }
+
+    pub(super) fn next_frame(&mut self) -> Option<[i16; 2]> {
+        if self.cursor == self.len {
+            self.len = self.queue.read_block(&mut self.block);
+            self.cursor = 0;
+        }
+        if self.cursor == self.len {
+            return None;
+        }
+        let frame = self.block[self.cursor];
+        self.cursor += 1;
+        Some(frame)
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.cursor == self.len && self.queue.exhausted()
+    }
+}
+
+#[cfg(test)]
+mod experimental_sampledata_tests {
+    use super::{DynamicPcmQueue, DynamicPcmReader, dynamic_pcm_i16};
+    #[test]
+    fn underrun_is_not_eof() {
+        let queue = DynamicPcmQueue::default();
+        let mut reader = DynamicPcmReader::new(queue.clone());
+        assert_eq!(reader.next_frame(), None);
+        assert!(!reader.exhausted());
+        queue.append(vec![[1, -2], [3, -4]], false);
+        assert_eq!(reader.next_frame(), Some([1, -2]));
+        assert_eq!(queue.status(), (0, 2, false));
+        queue.append(vec![[5, -6]], true);
+        assert_eq!(reader.next_frame(), Some([3, -4]));
+        assert!(!reader.exhausted());
+        assert_eq!(reader.next_frame(), Some([5, -6]));
+        assert!(reader.exhausted());
+    }
+    #[test]
+    fn finished_queue_rejects_late_frames() {
+        let queue = DynamicPcmQueue::default();
+        let mut reader = DynamicPcmReader::new(queue.clone());
+        queue.append(vec![[1, 2]], true);
+        queue.append(vec![[3, 4]], false);
+        assert_eq!(queue.status(), (1, 1, true));
+        assert_eq!(reader.next_frame(), Some([1, 2]));
+        assert!(reader.exhausted());
+    }
+    #[test]
+    fn multiple_blocks_preserve_order_and_position() {
+        let queue = DynamicPcmQueue::default();
+        let mut reader = DynamicPcmReader::new(queue.clone());
+        queue.append(vec![[1, 2]; 2048], false);
+        queue.append(vec![[3, 4]; 2048], false);
+        assert_eq!(queue.status(), (4096, 4096, false));
+        for _ in 0..2048 {
+            assert_eq!(reader.next_frame(), Some([1, 2]));
+        }
+        assert_eq!(reader.next_frame(), Some([3, 4]));
+        assert_eq!(queue.status(), (1920, 4096, false));
+        for _ in 1..2048 {
+            assert_eq!(reader.next_frame(), Some([3, 4]));
+        }
+        assert_eq!(reader.next_frame(), None);
+        assert!(!reader.exhausted());
+    }
+    #[test]
+    fn eof_waits_for_local_partial_block() {
+        let queue = DynamicPcmQueue::default();
+        let mut reader = DynamicPcmReader::new(queue.clone());
+        queue.append(vec![[7, -7]; 129], true);
+        for _ in 0..129 {
+            assert!(!reader.exhausted());
+            assert_eq!(reader.next_frame(), Some([7, -7]));
+        }
+        assert!(reader.exhausted());
+        assert_eq!(reader.next_frame(), None);
+    }
+    #[test]
+    fn empty_finish_drains_prefetched_tail() {
+        let queue = DynamicPcmQueue::default();
+        let mut reader = DynamicPcmReader::new(queue.clone());
+        queue.append(vec![[7, -7]; 3], false);
+        assert_eq!(reader.next_frame(), Some([7, -7]));
+        queue.append(Vec::new(), true);
+        assert!(queue.exhausted());
+        for _ in 0..2 {
+            assert!(!reader.exhausted());
+            assert_eq!(reader.next_frame(), Some([7, -7]));
+        }
+        assert!(reader.exhausted());
+    }
+    #[test]
+    fn reader_refills_only_at_block_boundary() {
+        let queue = DynamicPcmQueue::default();
+        let mut reader = DynamicPcmReader::new(queue.clone());
+        queue.append(vec![[9, -9]; 256], false);
+        assert_eq!(reader.next_frame(), Some([9, -9]));
+        assert_eq!(queue.status().0, 128);
+        for _ in 1..128 {
+            assert_eq!(reader.next_frame(), Some([9, -9]));
+        }
+        assert_eq!(queue.status().0, 128);
+        assert_eq!(reader.next_frame(), Some([9, -9]));
+        assert_eq!(queue.status().0, 0);
+    }
+    #[test]
+    fn pcm_conversion() {
+        assert_eq!(dynamic_pcm_i16(-1.0), -32768);
+        assert_eq!(dynamic_pcm_i16(1.0), 32767);
+        assert_eq!(dynamic_pcm_i16(0.5), 16384);
+        assert_eq!(dynamic_pcm_i16(f32::NAN), 0);
+    }
+}
+
+fn dynamic_pcm_i16(sample: f32) -> i16 {
+    if !sample.is_finite() {
+        return 0;
+    }
+    (sample.clamp(-1.0, 1.0) * 32768.0).round() as i16
+}
+
+#[derive(Clone, Collect)]
+#[collect(no_drop)]
+struct DynamicSampleSound<'gc> {
+    target: crate::avm2::Object<'gc>,
+    #[collect(require_static)]
+    queue: DynamicPcmQueue,
+}
+
 pub trait AudioBackend: Any {
     fn play(&mut self);
     fn pause(&mut self);
@@ -103,6 +319,11 @@ pub trait AudioBackend: Any {
 
     /// Registers MP3 audio from an external source.
     fn register_mp3(&mut self, data: &[u8]) -> Result<SoundHandle, DecodeError>;
+
+    /// Starts a script-generated stereo PCM stream at 44.1 kHz.
+    fn start_dynamic_pcm(&mut self, _queue: DynamicPcmQueue) -> Option<SoundInstanceHandle> {
+        None
+    }
 
     /// Plays a sound.
     fn start_sound(
@@ -435,7 +656,12 @@ impl<'gc> AudioManager<'gc> {
                 }
 
                 if let Some(object) = sound.avm2_object {
-                    object.set_position(duration.as_millis());
+                    let end_position = sound
+                        .dynamic_sample
+                        .as_ref()
+                        .map(|dynamic| dynamic.queue.status().1 as f64 * 1000.0 / 44100.0)
+                        .unwrap_or_else(|| duration.as_millis());
+                    object.set_position(end_position);
 
                     event_targets.push(object);
                 }
@@ -451,6 +677,140 @@ impl<'gc> AudioManager<'gc> {
 
         // Update sound transforms, if dirty.
         context.audio_manager.update_sound_transforms(context.audio);
+    }
+
+    /// Start a generated sound, preserving ordinary SoundChannel lifecycle and transforms.
+    pub fn start_dynamic_sample(
+        &mut self,
+        audio: &mut dyn AudioBackend,
+        target: crate::avm2::Object<'gc>,
+        channel: SoundChannelObject<'gc>,
+        transform: Option<display_object::SoundTransform>,
+    ) -> Option<SoundInstanceHandle> {
+        if self.sounds.len() >= Self::MAX_SOUNDS {
+            return None;
+        }
+        let queue = DynamicPcmQueue::default();
+        let handle = audio.start_dynamic_pcm(queue.clone())?;
+        let instance = SoundInstance {
+            sound: None,
+            instance: handle,
+            display_object: None,
+            transform: transform.unwrap_or_default(),
+            avm1_object: None,
+            avm2_object: Some(channel),
+            stream_start_frame: None,
+            dynamic_sample: Some(DynamicSampleSound { target, queue }),
+        };
+        audio.set_sound_transform(handle, self.transform_for_sound(&instance));
+        self.sounds.push(instance);
+        Some(handle)
+    }
+
+    pub(crate) fn update_dynamic_samples(context: &mut UpdateContext<'gc>) {
+        use crate::avm2::bytearray::Endian;
+        use crate::avm2::{Activation, Value};
+        // Adapt lookahead to the backend buffer size. Keep it bounded to avoid
+        // accumulating large amounts of silence ahead of new game sound effects.
+        let backend_frames = context
+            .audio
+            .position_resolution()
+            .map(|duration| (duration.as_secs_f64() * 44100.0).ceil() as usize)
+            .unwrap_or(2048);
+        let target_frames = backend_frames.saturating_add(4096).clamp(4096, 20480);
+        // Snapshot only: listeners may start or stop sounds during dispatch.
+        let active: Vec<_> = context
+            .audio_manager
+            .sounds
+            .iter()
+            .filter_map(|sound| Some((sound.instance, sound.dynamic_sample.clone()?)))
+            .collect();
+        for (handle, dynamic) in active {
+            // At most 8 callbacks per sound per tick. The queue stays below
+            // 20480 + 8192 shared frames, plus up to 128 consumer frames.
+            for _ in 0..8 {
+                let (buffered, position, finished) = dynamic.queue.status();
+                if finished
+                    || buffered >= target_frames
+                    || !context.audio_manager.is_sound_playing(handle)
+                    || !context.audio.is_sound_playing(handle)
+                {
+                    break;
+                }
+                let event = {
+                    let mut activation = Activation::from_nothing(context);
+                    let class = activation.avm2().classes().bytearray;
+                    let Ok(data) = class.construct(&mut activation, &[]) else {
+                        dynamic.queue.append(Vec::new(), true);
+                        break;
+                    };
+                    let Some(data) = data.as_object() else {
+                        dynamic.queue.append(Vec::new(), true);
+                        break;
+                    };
+                    let event_type = AvmString::new_utf8(activation.gc(), "sampleData");
+                    let class = activation.avm2().classes().sampledataevent;
+                    let event = Avm2EventObject::from_class_and_args(
+                        &mut activation,
+                        class,
+                        &[
+                            event_type.into(),
+                            Value::Bool(false),
+                            Value::Bool(false),
+                            (position as f64).into(),
+                            data.into(),
+                        ],
+                    );
+                    event
+                };
+                Avm2::dispatch_event(context, event, dynamic.target);
+                // A listener can stop the channel or replace the active playback.
+                if !context.audio_manager.is_sound_playing(handle)
+                    || !context.audio.is_sound_playing(handle)
+                {
+                    break;
+                }
+                // Read the event's data after dispatch: a listener may replace the ByteArray.
+                let data = {
+                    let mut activation = Activation::from_nothing(context);
+                    let name = AvmString::new_utf8(activation.gc(), "data");
+                    let event: crate::avm2::Object<'gc> = event.into();
+                    Value::from(event)
+                        .get_public_property(name, &mut activation)
+                        .ok()
+                        .and_then(|value| value.as_object())
+                };
+                let Some(data) = data else {
+                    dynamic.queue.append(Vec::new(), true);
+                    break;
+                };
+                let Some(bytes) = data.as_bytearray() else {
+                    dynamic.queue.append(Vec::new(), true);
+                    break;
+                };
+                let mut frames = Vec::with_capacity((bytes.len() / 8).min(8192));
+                let little = bytes.endian() == Endian::Little;
+                for frame in bytes.bytes().chunks_exact(8).take(8192) {
+                    let mut pair = [0i16; 2];
+                    for (ch, sample) in frame.chunks_exact(4).enumerate() {
+                        let raw = [sample[0], sample[1], sample[2], sample[3]];
+                        let value = if little {
+                            f32::from_le_bytes(raw)
+                        } else {
+                            f32::from_be_bytes(raw)
+                        };
+                        pair[ch] = dynamic_pcm_i16(value);
+                    }
+                    frames.push(pair);
+                }
+                let count = frames.len();
+                let ended = count < 2048;
+                dynamic.queue.append(frames, ended);
+                if ended {
+                    break;
+                }
+            }
+        }
     }
 
     /// Starts a sound and optionally associates it with a Display Object.
@@ -477,6 +837,7 @@ impl<'gc> AudioManager<'gc> {
                 avm1_object,
                 avm2_object: None,
                 stream_start_frame: None,
+                dynamic_sample: None,
             };
 
             if let Some(transform) = transform {
@@ -607,6 +968,7 @@ impl<'gc> AudioManager<'gc> {
                 avm1_object: None,
                 avm2_object: None,
                 stream_start_frame: Some(clip_frame),
+                dynamic_sample: None,
             };
             audio.set_sound_transform(handle, self.transform_for_sound(&instance));
             self.sounds.push(instance);
@@ -633,6 +995,7 @@ impl<'gc> AudioManager<'gc> {
                 avm1_object: None,
                 avm2_object: None,
                 stream_start_frame: None,
+                dynamic_sample: None,
             };
             audio.set_sound_transform(handle, self.transform_for_sound(&instance));
             self.sounds.push(instance);
@@ -874,6 +1237,7 @@ pub struct SoundInstance<'gc> {
     avm2_object: Option<SoundChannelObject<'gc>>,
 
     stream_start_frame: Option<u16>,
+    dynamic_sample: Option<DynamicSampleSound<'gc>>,
 }
 
 /// A sound transform for a playing sound, for use by audio backends.

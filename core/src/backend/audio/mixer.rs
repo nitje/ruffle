@@ -90,6 +90,34 @@ trait Stream: dasp::signal::Signal<Frame = [i16; 2]> + Send + Sync {
     fn source_sample_rate(&self) -> u16;
 }
 
+// An empty queue is a temporary underrun, not the end of the stream.
+struct DynamicPcmStream {
+    reader: super::DynamicPcmReader,
+    position: u32,
+}
+impl Stream for DynamicPcmStream {
+    fn source_position(&self) -> u32 {
+        self.position
+    }
+    fn source_sample_rate(&self) -> u16 {
+        44100
+    }
+}
+impl dasp::signal::Signal for DynamicPcmStream {
+    type Frame = [i16; 2];
+    fn next(&mut self) -> Self::Frame {
+        if let Some(frame) = self.reader.next_frame() {
+            self.position = self.position.saturating_add(1);
+            frame
+        } else {
+            [0; 2]
+        }
+    }
+    fn is_exhausted(&self) -> bool {
+        self.reader.exhausted()
+    }
+}
+
 /// A stream that wraps a `Decoder`.
 struct DecoderStream<D> {
     decoder: D,
@@ -608,6 +636,22 @@ impl AudioMixer {
         Ok(handle)
     }
 
+    pub fn start_dynamic_pcm(&mut self, queue: super::DynamicPcmQueue) -> SoundInstanceHandle {
+        let stream = DynamicPcmStream {
+            reader: super::DynamicPcmReader::new(queue),
+            position: 0,
+        };
+        let stream: Box<dyn Stream> = if self.output_sample_rate == 44100 {
+            Box::new(stream)
+        } else {
+            Box::new(self.make_resampler(stream))
+        };
+        self.sound_instances
+            .lock()
+            .expect("Cannot be called reentrant")
+            .insert(SoundInstance::new_stream(stream))
+    }
+
     /// Starts a `Substream` backed audio stream.
     pub fn start_substream(
         &mut self,
@@ -1069,6 +1113,12 @@ impl dasp::signal::Signal for EnvelopeSignal {
 #[macro_export]
 macro_rules! impl_audio_mixer_backend {
     ($mixer:ident) => {
+        fn start_dynamic_pcm(
+            &mut self,
+            queue: $crate::backend::audio::DynamicPcmQueue,
+        ) -> Option<$crate::backend::audio::SoundInstanceHandle> {
+            Some(self.$mixer.start_dynamic_pcm(queue))
+        }
         #[inline]
         fn register_sound(&mut self, swf_sound: &swf::Sound) -> Result<SoundHandle, RegisterError> {
             self.$mixer.register_sound(swf_sound)

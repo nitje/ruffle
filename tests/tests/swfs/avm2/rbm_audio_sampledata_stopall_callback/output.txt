@@ -1,0 +1,3 @@
+channels: true
+stopAll: true
+no completion after stopAll: true

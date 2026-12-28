@@ -1,0 +1,3 @@
+channel: true
+stopped in callback: true
+no completion after stop: true

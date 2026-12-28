@@ -1,0 +1,19 @@
+num_ticks = 24
+
+[[compilers]]
+type = "Asc"
+target = "test.swf"
+class = "Test"
+scripts = ["Test.as"]
+swf_version = 30
+
+[player_options]
+with_audio = true
+
+[audio_assertions.playing]
+frames = { from = 3, to = 4 }
+min_max_amplitude = 0.1
+
+[audio_assertions.finished]
+frames = { from = 12, to = 24 }
+max_amplitude = 0.0

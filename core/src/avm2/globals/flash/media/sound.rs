@@ -173,6 +173,37 @@ pub fn play<'gc>(
 
         let sound_channel = SoundChannelObject::empty(activation);
 
+        // An unloaded network sound must still follow the existing queued path.
+        // Only a newly created Sound with a sampleData listener is dynamic.
+        if sound_object.loading_state() == SoundLoadingState::New
+            && sound_object.sound_handle().is_none()
+        {
+            use crate::avm2::globals::slots::flash_events_event_dispatcher as dispatcher_slots;
+            let event_type = crate::string::AvmString::new_utf8(activation.gc(), "sampleData");
+            let listens = this
+                .get_slot(dispatcher_slots::DISPATCH_LIST)
+                .as_object()
+                .and_then(|list| {
+                    list.as_dispatch_mut(activation.gc())
+                        .map(|dispatch| dispatch.has_event_listener(event_type))
+                })
+                .unwrap_or(false);
+            if listens {
+                let context = &mut *activation.context;
+                let instance = context.audio_manager.start_dynamic_sample(
+                    context.audio,
+                    this,
+                    sound_channel,
+                    sound_transform,
+                );
+                if let Some(instance) = instance {
+                    sound_channel.set_sound_instance(context, instance);
+                    return Ok(sound_channel.into());
+                }
+                tracing::warn!("Dynamic sound could not be started");
+                return Ok(Value::Null);
+            }
+        }
         let queued_play = QueuedPlay {
             position,
             sound_info,

@@ -634,6 +634,7 @@ impl Player {
         self.update_timers(dt);
         self.update(|context| {
             StreamManager::tick(context, dt);
+            AudioManager::update_dynamic_samples(context);
         });
         self.audio.tick();
     }

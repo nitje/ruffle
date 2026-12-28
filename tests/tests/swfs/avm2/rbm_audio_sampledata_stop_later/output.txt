@@ -1,0 +1,4 @@
+channel: true
+continuous until stop: true
+stopped: true
+no completion after stop: true

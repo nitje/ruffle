@@ -1,0 +1,4 @@
+channel: true
+ordered positions: true
+finite stream: true
+completion once: true
